@@ -16,6 +16,7 @@ pipe_mode=0
 json_mode=0
 verbose=0
 use_cache=1
+readme_mode=0
 limit=100
 min_stars=1
 since="2025-01-01"
@@ -28,13 +29,14 @@ while [ $i -lt $# ]; do
   a="${@:$((i+1)):1}"
   case "$a" in
     --pipe|--no-fzf|-p) pipe_mode=1 ;;
-
+    --readme|-r) readme_mode=1 ;;
     --json|-j) json_mode=1 ;;
     --no-cache) use_cache=0 ;;
     --verbose|-v) verbose=1 ;;
     --help|-h) echo "Usage: ghs [options] <term1> [term2] ..."
               echo "Options:"
               echo "  -p, --pipe, --no-fzf   Print results to stdout (skip fzf)"
+              echo "  -r, --readme                  Also search README content"
               echo "  --no-cache                    Skip cache, always fetch fresh"
               echo "  -j, --json                     Print raw JSON"
               echo "  -v, --verbose                  Show search status on stderr"
@@ -42,8 +44,10 @@ while [ $i -lt $# ]; do
               echo "  -s, --stars N                  Min stars filter (default 1)"
               echo "  -d, --since DATE               Push date filter (default 2025-01-01)"
               echo "  -o, --sort FIELD               Sort: stars/updated/forks (default stars)"
-              echo "  -l, --search-limit N           Max repos fetched per term from API (default 500)"
+              echo "  --search-limit N               Max repos fetched per term from API (default 500)"
               echo "  -h, --help                     This help"
+              echo ""
+              echo "Term anchors: ^foo word-start, foo\$ word-end, ^foo\$ whole-word"
               exit 0 ;;
     --limit|-n) limit="${@:$((i+2)):1}"; i=$((i+1)) ;;
     --stars|-s) min_stars="${@:$((i+2)):1}"; i=$((i+1)) ;;
@@ -56,6 +60,25 @@ while [ $i -lt $# ]; do
   i=$((i+1))
 done
 
+term_texts=()
+term_types=()
+for term in "${terms[@]}"; do
+  if [[ "$term" == ^*'$' ]] && [ ${#term} -gt 2 ]; then
+    term_texts+=("${term:1:${#term}-2}")
+    term_types+=("whole-word")
+  elif [[ "$term" == ^* ]]; then
+    term_texts+=("${term:1}")
+    term_types+=("word-start")
+  elif [[ "$term" == *'$' ]]; then
+    term_texts+=("${term:0:${#term}-1}")
+    term_types+=("word-end")
+  else
+    term_texts+=("$term")
+    term_types+=("substring")
+  fi
+done
+terms=("${term_texts[@]}")
+
 [ ${#terms[@]} -ge 1 ] || { echo "ghs: at least one search term required" >&2; exit 1; }
 find "$CACHE_DIR" -type f -mmin +$((CACHE_TTL / 60)) -delete 2>/dev/null || true
 
@@ -65,7 +88,7 @@ v() { [ "$verbose" -eq 1 ] && echo "ghs: $*" >&2; true; }
 
 if [ "$use_cache" -eq 1 ]; then
   IFS=$'\n' sorted=($(sort <<<"${terms[*]}")); unset IFS
-  cache_key=$(echo -n "${sorted[*]}" | md5 -q)
+  cache_key=$(echo -n "${sorted[*]}:readme=$readme_mode" | md5 -q)
   cache_file="$CACHE_DIR/$cache_key.json"
   mkdir -p "$CACHE_DIR"
   now=$(date +%s)
@@ -85,8 +108,10 @@ else
   [ "$use_cache" -eq 1 ] && v "cache miss, searching..."
   combined='[]'
   for term in "${terms[@]}"; do
+    match_flag=""
+    [ "$readme_mode" -eq 1 ] && match_flag="--match name,description,readme"
     result=$(gh search repos "$term" --sort "$sort_field" --limit "$SEARCH_LIMIT" \
-      --json fullName,description,url,stargazersCount,pushedAt || echo '[]')
+      $match_flag --json fullName,description,url,stargazersCount,pushedAt || echo '[]')
     count=$(echo "$result" | jq length)
     v "\"$term\" → $count repos"
     combined=$(jq -s 'add' <(echo "$combined") <(echo "$result"))
@@ -102,33 +127,96 @@ else
   v "combined → $unique unique repos ($(($(date +%s)-t0))s)"
 fi
 
+fetch_readme() {
+  local repo="$1"
+  local cache_key="${repo//\//_}"
+  local cache_dir="$CACHE_DIR/readme"
+  local cache_file="$cache_dir/$cache_key"
+  mkdir -p "$cache_dir"
+  if [ -f "$cache_file" ] && [ "$(( $(date +%s) - $(stat -f %m "$cache_file") ))" -le "$CACHE_TTL" ]; then
+    cat "$cache_file"; return
+  fi
+  local content
+  content=$(timeout 10 gh api "repos/$repo/readme" --jq '.content' 2>/dev/null) || return 1
+  echo "$content" | base64 -d 2>/dev/null | tr '[:upper:]' '[:lower:]' > "$cache_file.tmp" && mv "$cache_file.tmp" "$cache_file"
+  cat "$cache_file" 2>/dev/null || return 1
+}
+
 t1=$(date +%s)
 
+tsv_file="$temp_dir/data.tsv"
 jq -r '
   .[] | [.fullName, (.description // ""), .stargazersCount, .pushedAt, .url, (.fullName + " " + (.description // "") | ascii_downcase)]
   | @tsv
-' "$data_file" | awk -F'\t' -v terms="${terms[*]}" -v min_stars="$min_stars" -v since="$since" -v verbose="$verbose" '
+' "$data_file" > "$tsv_file"
+
+candidates="$temp_dir/candidates.txt"
+awk -F'\t' -v terms="${terms[*]}" -v types="${term_types[*]}" -v min_stars="$min_stars" \
+  -v since="$since" -v verbose="$verbose" '
 BEGIN {
   n = split(tolower(terms), ts, " ")
-  for (i = 1; i <= n; i++) ts[i] = ts[i]
+  split(types, tys, " ")
 }
 {
   and_ok = 1
   txt = $6
   for (i = 1; i <= n; i++) {
-    if (index(txt, ts[i]) == 0) { and_ok = 0; break }
+    if (tys[i] == "substring") {
+      if (index(txt, ts[i]) == 0) { and_ok = 0; break }
+    } else if (tys[i] == "word-start") {
+      if (match(txt, "(^|[^a-zA-Z0-9])" ts[i]) == 0) { and_ok = 0; break }
+    } else if (tys[i] == "word-end") {
+      if (match(txt, ts[i] "([^a-zA-Z0-9]|$)") == 0) { and_ok = 0; break }
+    } else if (tys[i] == "whole-word") {
+      if (match(txt, "(^|[^a-zA-Z0-9])" ts[i] "([^a-zA-Z0-9]|$)") == 0) { and_ok = 0; break }
+    }
   }
   star_ok = ($3 + 0 > min_stars + 0)
   date_ok = ($4 >= since)
   if (verbose) {
-    printf "ghs:  %-42s AND %s stars %s date %s\n", $1, (and_ok ? "✓" : "✗"), (star_ok ? "✓" : "✗"), (date_ok ? "✓" : "✗") > "/dev/stderr"
+    printf "ghs:  %-42s AND[name+desc] %s stars %s date %s\n", $1, (and_ok ? "✓" : "✗"), (star_ok ? "✓" : "✗"), (date_ok ? "✓" : "✗") > "/dev/stderr"
   }
-  if (and_ok && star_ok && date_ok) print $3 "|" $1 "|" $2 "|" $5
-}' | sort -t'|' -k1 -rn | head -"$limit" | awk -F'|' '{n++; printf "  #%d  ★%s  %s  %s\t%s\n", n, $1, $2, $3, $4}' > "$fzf_data" &
-pid=$!
-wait "$pid" 2>/dev/null
-fzfc=$(wc -l < "$fzf_data" 2>/dev/null | tr -d ' ') || fzfc=0
+  if (star_ok && date_ok) print $3 "\037" $1 "\037" $2 "\037" $5 "\037" and_ok
+}' "$tsv_file" > "$candidates"
+
+passers="$temp_dir/passers.txt"
+failers="$temp_dir/failers.txt"
+results="$temp_dir/results.txt"
+awk -F'\037' '{if($5==1) print > "'"$passers"'"; else print > "'"$failers"'"}' "$candidates"
+
+n=${#terms[@]}
+if [ "$readme_mode" -eq 1 ]; then
+  sort -t"$(printf '\037')" -k1 -rn "$failers" | head -"$((limit * 2))" | while IFS=$'\037' read -r stars fullName desc url and_ok; do
+    readme=$(fetch_readme "$fullName") || continue
+    all_ok=1
+    for ((idx=0; idx<n; idx++)); do
+      term="${terms[$idx]}"
+      type="${term_types[$idx]}"
+      case "$type" in
+        substring)
+          if [[ "$readme" != *"$term"* ]]; then all_ok=0; break; fi ;;
+        word-start)
+          if ! printf '%s' "$readme" | awk -v t="$term" '{if (match($0, "(^|[^a-zA-Z0-9])" t)) found=1} END {exit !found}'; then all_ok=0; break; fi ;;
+        word-end)
+          if ! printf '%s' "$readme" | awk -v t="$term" '{if (match($0, t "([^a-zA-Z0-9]|$)")) found=1} END {exit !found}'; then all_ok=0; break; fi ;;
+        whole-word)
+          if ! printf '%s' "$readme" | awk -v t="$term" '{if (match($0, "(^|[^a-zA-Z0-9])" t "([^a-zA-Z0-9]|$)")) found=1} END {exit !found}'; then all_ok=0; break; fi ;;
+      esac
+    done
+    if [ "$all_ok" -eq 1 ]; then
+      [ "$verbose" -eq 1 ] && echo "ghs:  $fullName AND[readme] ✓" >&2
+      printf "%s\037%s\037%s\037%s\n" "$stars" "$fullName" "$desc" "$url" >> "$temp_dir/readme_ok.txt"
+    fi
+  done
+fi
+
+{ cat "$passers"; [ -f "$temp_dir/readme_ok.txt" ] && cat "$temp_dir/readme_ok.txt"; } > "$results"
+
+fzfc=$(wc -l < "$results" | tr -d ' ')
 [ "$verbose" -eq 1 ] && echo "ghs: results: $fzfc repos passed ($(($(date +%s)-t1))s)" >&2
+
+sort -t"$(printf '\037')" -k1 -rn "$results" | head -"$limit" | awk -v FS="\037" '{n++; printf "  #%d  ★%s  %s  %s\t%s\n", n, $1, $2, $3, $4}' > "$fzf_data" &
+wait $! 2>/dev/null || true
 
 if [ "$json_mode" -eq 1 ]; then
   cat "$data_file"
