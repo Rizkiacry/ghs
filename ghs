@@ -186,7 +186,8 @@ awk -F'\037' '{if($5==1) print > "'"$passers"'"; else print > "'"$failers"'"}' "
 
 n=${#terms[@]}
 if [ "$readme_mode" -eq 1 ]; then
-  sort -t"$(printf '\037')" -k1 -rn "$failers" | head -"$((limit * 2))" | while IFS=$'\037' read -r stars fullName desc url and_ok; do
+  sort -t"$(printf '\037')" -k1 -rn "$failers" 2>/dev/null | head -"$((limit * 2))" > "$temp_dir/failers_top.txt" || true
+  while IFS=$'\037' read -r stars fullName desc url and_ok; do
     readme=$(fetch_readme "$fullName") || continue
     all_ok=1
     for ((idx=0; idx<n; idx++)); do
@@ -207,10 +208,10 @@ if [ "$readme_mode" -eq 1 ]; then
       [ "$verbose" -eq 1 ] && echo "ghs:  $fullName AND[readme] ✓" >&2
       printf "%s\037%s\037%s\037%s\n" "$stars" "$fullName" "$desc" "$url" >> "$temp_dir/readme_ok.txt"
     fi
-  done
+  done < "$temp_dir/failers_top.txt"
 fi
 
-{ cat "$passers"; [ -f "$temp_dir/readme_ok.txt" ] && cat "$temp_dir/readme_ok.txt"; } > "$results"
+{ [ -f "$passers" ] && cat "$passers"; [ -f "$temp_dir/readme_ok.txt" ] && cat "$temp_dir/readme_ok.txt"; } > "$results"
 
 fzfc=$(wc -l < "$results" | tr -d ' ')
 [ "$verbose" -eq 1 ] && echo "ghs: results: $fzfc repos passed ($(($(date +%s)-t1))s)" >&2
